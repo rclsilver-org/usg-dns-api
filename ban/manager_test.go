@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/rclsilver-org/usg-dns-api/db"
 )
 
@@ -407,5 +409,56 @@ func TestExecIPSetCommands(t *testing.T) {
 	}
 	if len(members) != 1 || members[0] != "1.2.3.4" {
 		t.Fatalf("members = %v", members)
+	}
+}
+
+func TestMetricsCountBansRefusalsLiftsAndGatewayErrors(t *testing.T) {
+	set := newMemSet("192.0.2.1")
+	m, store, c := newManager(t, set)
+	store.allow = []db.AllowEntry{{CIDR: "8.8.8.0/24"}}
+	ctx := context.Background()
+
+	m.Ban(ctx, Request{IP: attacker, Rule: "TraefikScanMassif", Source: "alertmanager"})
+	m.Ban(ctx, Request{IP: attacker, Rule: "TraefikScanMassif", Source: "alertmanager"}) // kept, not counted
+	m.Ban(ctx, Request{IP: "192.168.0.10"})
+	m.Ban(ctx, Request{IP: "8.8.8.8"})
+	m.Ban(ctx, Request{IP: "1.1.1.1", Reason: "test"})
+	m.Unban(ctx, "1.1.1.1", "manual")
+	c.advance(2 * time.Hour)
+	m.Expire(ctx)
+
+	set.fail = errors.New("gateway busy")
+	m.Ban(ctx, Request{IP: "9.9.9.9"})
+	if _, _, err := m.Reconcile(ctx); err == nil {
+		t.Fatal("reconcile should fail while the gateway refuses")
+	}
+
+	checks := []struct {
+		name string
+		got  float64
+		want float64
+	}{
+		{"created alertmanager", testutil.ToFloat64(m.metrics.created.WithLabelValues("alertmanager", "TraefikScanMassif")), 1},
+		{"created manual", testutil.ToFloat64(m.metrics.created.WithLabelValues("manual", "")), 2},
+		{"refused private", testutil.ToFloat64(m.metrics.refused.WithLabelValues("not_bannable")), 1},
+		{"refused allowlisted", testutil.ToFloat64(m.metrics.refused.WithLabelValues("allowlisted")), 1},
+		{"lifted manual", testutil.ToFloat64(m.metrics.lifted.WithLabelValues("manual")), 1},
+		{"lifted expired", testutil.ToFloat64(m.metrics.lifted.WithLabelValues("expired")), 1},
+		{"ipset add errors", testutil.ToFloat64(m.metrics.ipsetErrors.WithLabelValues("add")), 1},
+		{"ipset list errors", testutil.ToFloat64(m.metrics.ipsetErrors.WithLabelValues("list")), 1},
+		{"no successful reconcile yet", testutil.ToFloat64(m.metrics.reconciled), 0},
+	}
+	for _, check := range checks {
+		if check.got != check.want {
+			t.Errorf("%s = %v, want %v", check.name, check.got, check.want)
+		}
+	}
+
+	set.fail = nil
+	if _, _, err := m.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if testutil.ToFloat64(m.metrics.repairs.WithLabelValues("added")) != 1 || testutil.ToFloat64(m.metrics.reconciled) == 0 {
+		t.Fatalf("repairs=%v reconciled=%v", testutil.ToFloat64(m.metrics.repairs.WithLabelValues("added")), testutil.ToFloat64(m.metrics.reconciled))
 	}
 }

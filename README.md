@@ -231,3 +231,21 @@ receivers:
 buttons to lift, extend or add a ban, and to manage the allowlist. The page holds no
 data and sends no token: it only works behind a reverse proxy that adds the
 `Authorization` header (and authenticates the user).
+
+### Metrics
+
+`GET /metrics` serves Prometheus metrics, without the token (counters only; the API
+listens on the LAN):
+
+| Metric | Meaning |
+| --- | --- |
+| `usg_dns_api_bans_active` | Addresses currently banned. |
+| `usg_dns_api_bans_created_total{source,rule}` | Bans created, by source (`alertmanager`, `manual`) and triggering alert. |
+| `usg_dns_api_bans_lifted_total{by}` | Bans lifted: `expired`, `manual`, `allowlist`. |
+| `usg_dns_api_bans_refused_total{reason}` | Ban requests refused: `not_bannable`, `allowlisted`, `too_many`. |
+| `usg_dns_api_ipset_errors_total{op}` | Failed `add`, `del` or `list` on the gateway set. |
+| `usg_dns_api_reconcile_repairs_total{action}` | Members the reconciliation had to put back (`added`) or take out (`removed`). |
+| `usg_dns_api_reconcile_last_success_timestamp_seconds` | Last successful reconciliation: stale means the gateway set is no longer watched. |
+| `usg_dns_api_allowlist_entries` | Allowlist size. |
+
+Plus the Go runtime and process metrics.

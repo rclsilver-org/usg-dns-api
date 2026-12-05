@@ -74,11 +74,15 @@ type Manager struct {
 	// mu serialises the read-decide-write sequences, so two alerts for the
 	// same address cannot both create a ban.
 	mu sync.Mutex
+
+	metrics *metrics
 }
 
 // NewManager builds a manager.
 func NewManager(store Store, set IPSet, cfg Config) *Manager {
-	return &Manager{store: store, set: set, cfg: cfg, now: time.Now}
+	m := &Manager{store: store, cfg: cfg, now: time.Now, metrics: newMetrics()}
+	m.set = &countingSet{IPSet: set, errors: m.metrics.ipsetErrors}
+	return m
 }
 
 // WithClock fixes the notion of time, for tests.
@@ -160,10 +164,10 @@ func activeFor(bans []db.Ban, ip string) (db.Ban, bool) {
 	return db.Ban{}, false
 }
 
-// Ban bans an address. An address already banned keeps its ban unchanged and
+// doBan bans an address. An address already banned keeps its ban unchanged and
 // created is false: an alert repeated while the attacker is already cut off
 // must not escalate it.
-func (m *Manager) Ban(ctx context.Context, req Request) (ban db.Ban, created bool, err error) {
+func (m *Manager) doBan(ctx context.Context, req Request) (ban db.Ban, created bool, err error) {
 	ip, err := ParseBannable(req.IP)
 	if err != nil {
 		return db.Ban{}, false, err
@@ -247,8 +251,8 @@ func (m *Manager) durationFor(offence int) time.Duration {
 	return m.cfg.Durations[index]
 }
 
-// Unban lifts the active ban of an address.
-func (m *Manager) Unban(ctx context.Context, ip, by string) (db.Ban, error) {
+// doUnban lifts the active ban of an address.
+func (m *Manager) doUnban(ctx context.Context, ip, by string) (db.Ban, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -301,8 +305,8 @@ func (m *Manager) Extend(ctx context.Context, ip string, duration time.Duration)
 	return changed[0], nil
 }
 
-// LiftCovered lifts the active bans an allowlist entry now covers.
-func (m *Manager) LiftCovered(ctx context.Context, cidr string) ([]db.Ban, error) {
+// doLiftCovered lifts the active bans an allowlist entry now covers.
+func (m *Manager) doLiftCovered(ctx context.Context, cidr string) ([]db.Ban, error) {
 	_, network, err := net.ParseCIDR(cidr)
 	if err != nil {
 		return nil, err
@@ -331,9 +335,9 @@ func (m *Manager) LiftCovered(ctx context.Context, cidr string) ([]db.Ban, error
 	return changed, nil
 }
 
-// Expire lifts the bans whose time is up. It is the only expiry there is: the
+// doExpire lifts the bans whose time is up. It is the only expiry there is: the
 // set the controller creates has no timeout of its own.
-func (m *Manager) Expire(ctx context.Context) ([]db.Ban, error) {
+func (m *Manager) doExpire(ctx context.Context) ([]db.Ban, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -365,12 +369,12 @@ func (m *Manager) Expire(ctx context.Context) ([]db.Ban, error) {
 	return changed, nil
 }
 
-// Reconcile brings the gateway set in line with the database: active bans
+// doReconcile brings the gateway set in line with the database: active bans
 // missing from it are added (after a reboot of the gateway, a failed add, or
 // a provisioning that rebuilt the group), addresses of lifted bans still in it
 // are removed. Anything else in the set — the placeholder the controller
 // requires, an address added by hand — is left alone.
-func (m *Manager) Reconcile(ctx context.Context) (added, removed []string, err error) {
+func (m *Manager) doReconcile(ctx context.Context) (added, removed []string, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 

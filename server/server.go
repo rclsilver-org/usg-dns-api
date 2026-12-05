@@ -8,6 +8,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/loopfz/gadgeto/tonic"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/sirupsen/logrus"
 	"github.com/wI2L/fizz"
 	"github.com/wI2L/fizz/openapi"
@@ -165,6 +168,16 @@ func NewServer(ctx context.Context, db *db.Database, unifi *unifi.Client, opts .
 	// The ban console: a static page with no data in it. It calls the API
 	// above, so it only works behind something that adds the token (the
 	// front door of the cluster does), never on its own.
+	// Prometheus metrics, without the token like /mon/ping: counters only, and
+	// the API listens on the LAN. Its own registry, so only what is listed
+	// here is exposed.
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	if s.bans != nil {
+		registry.MustRegister(s.bans.Collectors()...)
+	}
+	engine.GET("/metrics", gin.WrapH(promhttp.HandlerFor(registry, promhttp.HandlerOpts{})))
+
 	engine.GET("/ui", serveUI)
 	engine.GET("/", func(c *gin.Context) { c.Redirect(http.StatusFound, "/ui") })
 

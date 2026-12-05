@@ -285,3 +285,31 @@ func TestConsolePageIsServedWithoutToken(t *testing.T) {
 		t.Fatalf("root: %d %v", r.Code, r.Header())
 	}
 }
+
+func TestMetricsEndpoint(t *testing.T) {
+	h := newHarness(t, true)
+	h.call(http.MethodPost, "/bans", map[string]string{"ip": "45.138.12.215", "duration": "1h"})
+
+	r := h.do(http.MethodGet, "/metrics", "", nil)
+	if r.Code != http.StatusOK {
+		t.Fatalf("metrics: %d", r.Code)
+	}
+	body := r.Body.String()
+	for _, want := range []string{
+		"usg_dns_api_bans_active 1",
+		`usg_dns_api_bans_created_total{rule="",source="manual"} 1`,
+		"usg_dns_api_allowlist_entries 0",
+		"go_goroutines",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics lack %q", want)
+		}
+	}
+
+	// Without bans configured, the endpoint still answers, with the process
+	// metrics only.
+	h = newHarness(t, false)
+	if r := h.do(http.MethodGet, "/metrics", "", nil); r.Code != http.StatusOK || strings.Contains(r.Body.String(), "usg_dns_api_bans_active") {
+		t.Fatalf("metrics without bans: %d", r.Code)
+	}
+}
