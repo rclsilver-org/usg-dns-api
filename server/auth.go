@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -10,7 +11,9 @@ import (
 
 func (s *Server) AuthMiddleware() gin.HandlerFunc {
 	return func(ctx *gin.Context) {
-		token := ctx.GetHeader("Authorization")
+		// "Bearer <token>" as Alertmanager sends it, or the bare token as the
+		// existing clients do.
+		token := strings.TrimPrefix(ctx.GetHeader("Authorization"), "Bearer ")
 
 		if token == "" {
 			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "Token required"})

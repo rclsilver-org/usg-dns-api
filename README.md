@@ -58,6 +58,10 @@ read from the environment by starting the program with `-c ""` and setting
 | `UNIFI_INSECURE` | no | `false` | Skip the TLS certificate verification. |
 | `HOSTS_FILE` | no | `/config/user-data/hosts` | Generated hosts file. |
 | `DB_PATH` | no | `/config/user-data/usg-dns-api.db` | Database file. |
+| `BAN_IPSET` | no | | Gateway set the ban rule drops (see [Temporary bans](#temporary-bans)). Empty disables bans. |
+| `BAN_IPSET_BIN` | no | `/sbin/ipset` | The `ipset` command. |
+| `BAN_DURATIONS` | no | `1h,24h,7d` | Ban duration by offence over the last 30 days; the last one applies beyond. |
+| `BAN_MAX_ACTIVE` | no | `1000` | Cap on simultaneous bans, a fuse against a detection gone wrong (`0` for none). |
 
 The last two defaults are the ones baked into the `.deb` package; a local build
 writes `hosts` and `usg-dns-api.db` in the current directory instead.
@@ -155,3 +159,75 @@ To configure `dnsmasq` persistently on Ubiquiti routers, edit the `config.gatewa
   ```
 
 This API allows you to easily manage DNS records through a simple HTTP interface with the token-based authentication for secure access.
+
+## Temporary bans
+
+Besides DNS records, the API can ban IP addresses at the gateway for a while: the
+addresses are dropped by a firewall rule, and lifted when their time is up.
+
+### How it works
+
+The **firewall rule and its set are created in the UniFi controller**, which persists
+them across provisioning and reboots:
+
+1. an *IPv4 Address/Subnet* group (for instance `traefik-bans`) holding a single
+   placeholder address, `192.0.2.1` (a documentation address: the controller refuses
+   an empty group);
+2. an *Internet In* rule, before the predefined ones, dropping that group as source.
+
+On the gateway the group is an ipset named after its controller ID (a 24-character
+hexadecimal string, see `show configuration commands | grep address-group`). Set
+`BAN_IPSET` to that name.
+
+The API then only **adds and removes members** with `ipset`: a ban applies
+immediately, without any provisioning. A provisioning that does not change the group
+itself leaves the members alone (verified on a USG-Pro-4, firmware 4.4.57). Every 30
+seconds the API lifts the expired bans and puts back any active ban missing from the
+set — after a reboot of the gateway, for instance. It never touches a member it did
+not ban, the placeholder included.
+
+The set the controller creates has no timeout of its own: the expiry is the API's.
+
+### Rules
+
+- **Escalation**: the first ban of an address lasts the first `BAN_DURATIONS` value,
+  a repeat within 30 days the second, and so on. An alert repeated while the address
+  is already banned keeps the ban as it is.
+- **Never banned**: private, loopback, link-local, carrier-grade NAT, multicast and
+  documentation addresses, and everything on the allowlist. Adding an allowlist
+  entry lifts the active bans it covers.
+- **History**: lifted bans are kept 90 days.
+
+### Endpoints
+
+All of them require the master token, as `Authorization: <token>` or
+`Authorization: Bearer <token>`.
+
+| Method and path | Effect |
+| --- | --- |
+| `GET /bans` | Active bans; `?all=true` adds the lifted ones. |
+| `POST /bans` | Manual ban: `{"ip", "reason", "duration"}` (`duration` such as `6h` or `7d`, empty to follow the escalation). |
+| `PUT /bans/{ip}` | Extend an active ban to `{"duration"}` from now. |
+| `DELETE /bans/{ip}` | Lift an active ban. |
+| `GET /allowlist`, `POST /allowlist`, `DELETE /allowlist/{id}` | Manage the allowlist: `{"cidr", "comment"}`. |
+| `POST /webhooks/alertmanager` | Alertmanager webhook: bans the `ClientHost` label of every firing alert. Resolved alerts change nothing. |
+
+Which alerts lead to a ban is decided by the Alertmanager route sending them here:
+
+```yaml
+receivers:
+  - name: ban
+    webhook_configs:
+      - url: http://192.168.0.1:4040/webhooks/alertmanager
+        send_resolved: false
+        http_config:
+          authorization:
+            credentials: <master-token>
+```
+
+### Console
+
+`GET /ui` serves a small page listing the bans (address, reason, offence, dates) with
+buttons to lift, extend or add a ban, and to manage the allowlist. The page holds no
+data and sends no token: it only works behind a reverse proxy that adds the
+`Authorization` header (and authenticates the user).

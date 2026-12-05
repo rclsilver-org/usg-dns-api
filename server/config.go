@@ -4,6 +4,8 @@ import (
 	"fmt"
 
 	"github.com/ovh/configstore"
+
+	"github.com/rclsilver-org/usg-dns-api/ban"
 )
 
 const (
@@ -26,6 +28,8 @@ type config struct {
 	Version string
 
 	Verbose bool
+
+	Bans *ban.Manager
 }
 
 func loadConfig() (*config, error) {

@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bans — porte d'entrée</title>
+<style>
+  :root { color-scheme: light dark; --muted: #6b7280; --line: #d1d5db; --bad: #b91c1c; --ok: #15803d; }
+  @media (prefers-color-scheme: dark) { :root { --muted: #9ca3af; --line: #374151; --bad: #f87171; --ok: #4ade80; } }
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 0 auto; padding: 1rem; max-width: 72rem; }
+  h1 { font-size: 1.3rem; margin: 0 0 .25rem; }
+  h2 { font-size: 1.05rem; margin: 1.75rem 0 .5rem; }
+  p.hint { color: var(--muted); margin: 0 0 1rem; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; color: var(--muted); font-size: .85rem; }
+  td.ip { font-family: ui-monospace, monospace; white-space: nowrap; }
+  td.actions { white-space: nowrap; text-align: right; }
+  .muted { color: var(--muted); }
+  .error { color: var(--bad); margin: .5rem 0; }
+  .ok { color: var(--ok); }
+  button { font: inherit; padding: .2rem .6rem; cursor: pointer; }
+  form { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: .5rem 0 0; }
+  input { font: inherit; padding: .25rem .4rem; }
+  label.toggle { color: var(--muted); font-size: .9rem; }
+  .empty { color: var(--muted); padding: .75rem .5rem; }
+</style>
+</head>
+<body>
+<h1>Bans de la porte d'entrée</h1>
+<p class="hint">Adresses bloquées par l'USG (règle <code>traefik-bans</code>, ports Traefik). Un ban levé ici prend effet immédiatement.</p>
+<div id="error" class="error" role="alert"></div>
+
+<h2>Bans actifs</h2>
+<table>
+  <thead><tr><th>Adresse</th><th>Raison</th><th>Récidive</th><th>Depuis</th><th>Jusqu'à</th><th></th></tr></thead>
+  <tbody id="active"></tbody>
+</table>
+
+<form id="ban-form">
+  <strong>Bannir à la main :</strong>
+  <input name="ip" placeholder="adresse IPv4" required size="16">
+  <input name="reason" placeholder="raison" size="28">
+  <input name="duration" placeholder="durée (ex. 6h, 7d — vide : progressive)" size="30">
+  <button type="submit">Bannir</button>
+</form>
+
+<h2>Liste blanche</h2>
+<p class="hint">Adresses ou réseaux jamais bannis. Ajouter une entrée lève les bans qu'elle couvre.</p>
+<table>
+  <thead><tr><th>Adresse / réseau</th><th>Commentaire</th><th>Ajoutée le</th><th></th></tr></thead>
+  <tbody id="allowlist"></tbody>
+</table>
+<form id="allow-form">
+  <input name="cidr" placeholder="1.2.3.4 ou 1.2.3.0/24" required size="20">
+  <input name="comment" placeholder="commentaire" size="28">
+  <button type="submit">Ajouter</button>
+</form>
+
+<h2>Historique <label class="toggle"><input type="checkbox" id="show-history"> afficher</label></h2>
+<table id="history-table" hidden>
+  <thead><tr><th>Adresse</th><th>Raison</th><th>Récidive</th><th>Du</th><th>Levé le</th><th>Levé par</th></tr></thead>
+  <tbody id="history"></tbody>
+</table>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const fmt = new Intl.DateTimeFormat("fr-FR", { dateStyle: "short", timeStyle: "short" });
+const date = (s) => (s ? fmt.format(new Date(s)) : "");
+const liftedBy = { expired: "expiration", manual: "à la main", allowlist: "liste blanche" };
+
+function cell(text, cls) {
+  const td = document.createElement("td");
+  td.textContent = text;
+  if (cls) td.className = cls;
+  return td;
+}
+
+function remaining(seconds) {
+  if (!seconds) return "";
+  const h = Math.floor(seconds / 3600), m = Math.floor((seconds % 3600) / 60);
+  if (h >= 48) return ` (${Math.round(h / 24)} j)`;
+  return h ? ` (${h} h ${m} min)` : ` (${m} min)`;
+}
+
+async function api(method, path, body) {
+  const response = await fetch(path, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!response.ok) {
+    let message = response.statusText;
+    try { message = (await response.json()).message || message; } catch (_) {}
+    throw new Error(`${response.status} — ${message}`);
+  }
+  return response.status === 204 ? null : response.json();
+}
+
+function showError(error) { $("error").textContent = error ? error.message : ""; }
+
+function button(label, action) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.textContent = label;
+  b.addEventListener("click", async () => {
+    try { showError(null); await action(); await refresh(); } catch (e) { showError(e); }
+  });
+  return b;
+}
+
+function empty(tbody, columns, text) {
+  const tr = document.createElement("tr");
+  const td = cell(text, "empty");
+  td.colSpan = columns;
+  tr.append(td);
+  tbody.append(tr);
+}
+
+async function refresh() {
+  const [bans, allow] = await Promise.all([api("GET", "bans?all=true"), api("GET", "allowlist")]);
+
+  const active = $("active"), history = $("history"), allowlist = $("allowlist");
+  active.replaceChildren(); history.replaceChildren(); allowlist.replaceChildren();
+
+  for (const b of bans) {
+    const tr = document.createElement("tr");
+    const reason = b.reason + (b.rule && b.rule !== b.reason ? ` — ${b.rule}` : "");
+    if (b.active) {
+      const actions = cell("", "actions");
+      actions.append(
+        button("Prolonger…", async () => {
+          const duration = prompt(`Prolonger le ban de ${b.ip} pour combien de temps à partir de maintenant ? (ex. 24h, 7d)`, "24h");
+          if (duration) await api("PUT", `bans/${encodeURIComponent(b.ip)}`, { duration });
+        }),
+        " ",
+        button("Débannir", async () => {
+          if (confirm(`Débannir ${b.ip} ?`)) await api("DELETE", `bans/${encodeURIComponent(b.ip)}`);
+        }),
+      );
+      tr.append(cell(b.ip, "ip"), cell(reason), cell(`n° ${b.offence}`), cell(date(b.created_at)),
+        cell(date(b.expires_at) + remaining(b.remaining_seconds)), actions);
+      active.append(tr);
+    } else {
+      tr.append(cell(b.ip, "ip"), cell(reason), cell(`n° ${b.offence}`), cell(date(b.created_at)),
+        cell(date(b.lifted_at)), cell(liftedBy[b.lifted_by] || b.lifted_by, "muted"));
+      history.append(tr);
+    }
+  }
+  if (!active.children.length) empty(active, 6, "Aucun ban actif.");
+  if (!history.children.length) empty(history, 6, "Aucun ban levé.");
+
+  for (const entry of allow) {
+    const tr = document.createElement("tr");
+    const actions = cell("", "actions");
+    actions.append(button("Retirer", async () => {
+      if (confirm(`Retirer ${entry.cidr} de la liste blanche ?`)) await api("DELETE", `allowlist/${entry.id}`);
+    }));
+    tr.append(cell(entry.cidr, "ip"), cell(entry.comment || ""), cell(date(entry.created_at)), actions);
+    allowlist.append(tr);
+  }
+  if (!allowlist.children.length) empty(allowlist, 4, "Liste blanche vide.");
+}
+
+function onSubmit(form, action) {
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(form));
+    try { showError(null); await action(data); form.reset(); await refresh(); } catch (e) { showError(e); }
+  });
+}
+
+onSubmit($("ban-form"), (d) => api("POST", "bans", { ip: d.ip.trim(), reason: d.reason.trim(), duration: d.duration.trim() }));
+onSubmit($("allow-form"), async (d) => {
+  const result = await api("POST", "allowlist", { cidr: d.cidr.trim(), comment: d.comment.trim() });
+  if (result.lifted.length) alert(`Bans levés : ${result.lifted.map((b) => b.ip).join(", ")}`);
+});
+$("show-history").addEventListener("change", (e) => { $("history-table").hidden = !e.target.checked; });
+
+refresh().catch(showError);
+setInterval(() => refresh().catch(showError), 30000);
+</script>
+</body>
+</html>

@@ -5,10 +5,12 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 
+	"github.com/rclsilver-org/usg-dns-api/ban"
 	"github.com/rclsilver-org/usg-dns-api/db"
 	"github.com/rclsilver-org/usg-dns-api/pkg/pid"
 	"github.com/rclsilver-org/usg-dns-api/server"
@@ -64,7 +66,26 @@ var serverCmd = &cobra.Command{
 		}
 		logrus.WithContext(ctx).Debug("successfully connected to unifi-controller")
 
-		s, err := server.NewServer(ctx, db, unifi, server.WithVerbose(verbose), server.WithTitle("usg-dns-api"), server.WithVersion(version.VersionFull()))
+		options := []server.ServerOptions{
+			server.WithVerbose(verbose), server.WithTitle("usg-dns-api"), server.WithVersion(version.VersionFull()),
+		}
+
+		// Bans are optional: without BAN_IPSET the API manages DNS records only.
+		banSettings, err := ban.LoadSettings()
+		if err != nil {
+			logrus.WithContext(ctx).WithError(err).Fatal("unable to load the ban settings")
+		}
+		if banSettings.Enabled() {
+			manager := ban.NewManager(db, ban.NewExecIPSet(banSettings.IPSetBin, banSettings.IPSet), banSettings.Config)
+			options = append(options, server.WithBans(manager))
+			// Expiry and reconciliation with the gateway set. The first pass
+			// runs at once: after a reboot of the gateway, it puts the active
+			// bans back in the set.
+			go manager.Run(ctx, 30*time.Second)
+			logrus.WithContext(ctx).WithField("ipset", banSettings.IPSet).Info("bans enabled")
+		}
+
+		s, err := server.NewServer(ctx, db, unifi, options...)
 		if err != nil {
 			logrus.WithContext(ctx).WithError(err).Fatal("unable to initialize the server")
 		}

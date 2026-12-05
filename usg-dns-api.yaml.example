@@ -31,6 +31,13 @@
 # - key: HOSTS_FILE
 #   value: /config/user-data/hosts
 
+# # Temporary bans: name of the gateway set the controller rule drops (empty: disabled)
+# - key: BAN_IPSET
+#   value: 6b13e2bab5581d38f4e11611
+#
+# - key: BAN_DURATIONS
+#   value: 1h,24h,7d
+
 # # DB
 # - key: DB_PATH
 #   value: /config/user-data/usg-dns-api.db

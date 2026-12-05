@@ -12,6 +12,7 @@ import (
 	"github.com/wI2L/fizz"
 	"github.com/wI2L/fizz/openapi"
 
+	"github.com/rclsilver-org/usg-dns-api/ban"
 	"github.com/rclsilver-org/usg-dns-api/db"
 	"github.com/rclsilver-org/usg-dns-api/unifi"
 )
@@ -30,6 +31,13 @@ func WithTitle(title string) func(opts *config) {
 	}
 }
 
+// WithBans enables the ban endpoints, backed by the given manager.
+func WithBans(manager *ban.Manager) func(opts *config) {
+	return func(opts *config) {
+		opts.Bans = manager
+	}
+}
+
 func WithVersion(version string) func(opts *config) {
 	return func(opts *config) {
 		opts.Version = version
@@ -41,6 +49,7 @@ type Server struct {
 	db     *db.Database
 	unifi  *unifi.Client
 	router *fizz.Fizz
+	bans   *ban.Manager
 
 	taskTrigger chan bool
 }
@@ -79,6 +88,7 @@ func NewServer(ctx context.Context, db *db.Database, unifi *unifi.Client, opts .
 		db:          db,
 		router:      router,
 		unifi:       unifi,
+		bans:        cfg.Bans,
 		taskTrigger: make(chan bool, 1),
 	}
 
@@ -113,6 +123,50 @@ func NewServer(ctx context.Context, db *db.Database, unifi *unifi.Client, opts .
 			fizz.Response(fmt.Sprint(http.StatusInternalServerError), "Server Error", APIError{}, nil, nil),
 		}, tonic.Handler(s.recordGet, http.StatusOK))
 	}
+
+	errorResponse := fizz.Response(fmt.Sprint(http.StatusInternalServerError), "Server Error", APIError{}, nil, nil)
+
+	bans := router.Group("/bans", "bans", "temporary bans at the gateway", s.AuthMiddleware())
+	{
+		bans.GET("", []fizz.OperationOption{
+			fizz.Summary("List the active bans, and with ?all=true the lifted ones"), errorResponse,
+		}, tonic.Handler(s.banList, http.StatusOK))
+		bans.POST("", []fizz.OperationOption{
+			fizz.Summary("Ban an address by hand"), errorResponse,
+		}, tonic.Handler(s.banAdd, http.StatusCreated))
+		bans.PUT(":ip", []fizz.OperationOption{
+			fizz.Summary("Extend an active ban to a duration from now"), errorResponse,
+		}, tonic.Handler(s.banExtend, http.StatusOK))
+		bans.DELETE(":ip", []fizz.OperationOption{
+			fizz.Summary("Lift an active ban"), errorResponse,
+		}, tonic.Handler(s.banDelete, http.StatusNoContent))
+	}
+
+	allowlist := router.Group("/allowlist", "allowlist", "addresses that are never banned", s.AuthMiddleware())
+	{
+		allowlist.GET("", []fizz.OperationOption{
+			fizz.Summary("List the allowlist"), errorResponse,
+		}, tonic.Handler(s.allowList, http.StatusOK))
+		allowlist.POST("", []fizz.OperationOption{
+			fizz.Summary("Add an address or a network, lifting the bans it covers"), errorResponse,
+		}, tonic.Handler(s.allowAdd, http.StatusCreated))
+		allowlist.DELETE(":allow_id", []fizz.OperationOption{
+			fizz.Summary("Remove an allowlist entry"), errorResponse,
+		}, tonic.Handler(s.allowDelete, http.StatusNoContent))
+	}
+
+	webhooks := router.Group("/webhooks", "webhooks", "inbound notifications", s.AuthMiddleware())
+	{
+		webhooks.POST("/alertmanager", []fizz.OperationOption{
+			fizz.Summary("Ban the ClientHost of every firing alert"), errorResponse,
+		}, tonic.Handler(s.banAlertmanager, http.StatusOK))
+	}
+
+	// The ban console: a static page with no data in it. It calls the API
+	// above, so it only works behind something that adds the token (the
+	// front door of the cluster does), never on its own.
+	engine.GET("/ui", serveUI)
+	engine.GET("/", func(c *gin.Context) { c.Redirect(http.StatusFound, "/ui") })
 
 	tonic.SetErrorHook(errorHook)
 
